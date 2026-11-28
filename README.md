@@ -117,6 +117,8 @@ About 37 GPU-hours in total (33 on RTX A6000, 3 on H200), over about 35 hours of
 ## Files
 
 - `src/train.py` trainer and evaluation, `src/env_worker.py` RoboTwin worker, `src/cfg.yml` model config, `src/seeds_train.json` seeds (subset of RLinf)
+- `SFT.md` the video SFT and SFT + RL modes (`--mode sft`, `sft_rl`): how they work, how to run them
+- `port/` running on NCSA DeltaAI (GH200, aarch64)
 - `train.sbatch` Slurm job (downloads weights and assets to node-local disk)
 - `results/` per-seed evaluations and training curves; `python summarize.py` reprints the table and tests (run it from the repo root)
 

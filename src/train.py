@@ -1,4 +1,14 @@
-"""GRPO on Efficient-WAM-RT. --mode action|video|both chooses the weights that are trained, --mode prep caches text and evaluates BC."""
+"""GRPO and video SFT on Efficient-WAM-RT.
+
+--mode chooses what is trained, on the same on-policy rollouts (4 groups x 8 per iteration):
+  action   GRPO on the action expert
+  video    GRPO on the video model (gradient through the video KV cache, needs kv_grad.patch)
+  both     GRPO on both
+  sft      video SFT only: flow-matching loss on the next-state video latents the simulator actually produced
+           (the 8 frames after actions 2, 4, ..., 16 of each chunk, as in Efficient-WAM training); no RL
+  sft_rl   each iteration: GRPO on the action expert (video frozen), then video SFT on the video model (action frozen)
+  prep     caches text and evaluates BC
+"""
 import argparse, functools, json, math, os, sys, threading, time, zipfile
 import multiprocessing as mp
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
@@ -35,7 +45,15 @@ def get_args():
     p.add_argument("--skip_last", type=int, default=1)
     p.add_argument("--clip", type=float, default=0.2)
     p.add_argument("--camera_near", type=float, default=0.01)
-    p.add_argument("--mode", choices=["prep", "action", "video", "both"], required=True)
+    p.add_argument("--mode", choices=["prep", "action", "video", "both", "sft", "sft_rl"], required=True)
+    p.add_argument("--sft_lr", type=float, default=1e-5, help="video SFT lr (Efficient-WAM stage 3 used 1e-5 for the video model)")
+    p.add_argument("--sft_data", choices=["all", "success"], default="all", help="chunks used as SFT targets: every rollout, or successful episodes only")
+    p.add_argument("--sft_epochs", type=int, default=1, help="passes over the (at most --max_chunks) SFT chunks per iteration")
+    p.add_argument("--sft_micro", type=int, default=8)
+    p.add_argument("--sft_frame_frac", type=float, default=0.5, help="fraction of rollout rounds that render the 8 future frames "
+                   "(ray-traced, ~3 s each per env, ~6x the simulation time when every round renders); SFT uses only those chunks")
+    p.add_argument("--iters_cap", type=int, default=0, help="debug: stop after this many iterations, skip the final evaluation")
+    p.add_argument("--seed_offset", type=int, default=0, help="debug: start the training-seed schedule at this index")
     p.add_argument("--train_tasks", default="handover_mic,stack_blocks_three")
     p.add_argument("--eval_tasks", default="handover_mic,stack_blocks_three,blocks_ranking_size,handover_block")
     p.add_argument("--iters", type=int, default=12)
@@ -59,8 +77,11 @@ def get_args():
     p.add_argument("--out", default="bench.json")
     a = p.parse_args()
     os.environ["WAM_EXEC"] = a.exec
-    a.micro = a.micro or {"action": 16, "video": 8, "both": 4, "prep": 8}[a.mode]
-    assert a.mb % a.micro == 0
+    a.micro = a.micro or {"action": 16, "video": 8, "both": 4, "prep": 8, "sft": 8, "sft_rl": 16}[a.mode]
+    assert a.mb % a.micro == 0 and a.mb % a.sft_micro == 0
+    a.rl = a.mode in ("action", "video", "both", "sft_rl")
+    a.sft = a.mode in ("sft", "sft_rl")
+    assert not a.sft or a.exec == "official", "video SFT targets need --exec official"
     return a
 
 
@@ -258,19 +279,45 @@ def main():
         return a_env, dict(cond=cond.cpu(), z=z.cpu(), state=state.cpu(), chain=torch.stack(chain, 1).cpu(),
                            lp=torch.stack(lps, 1).cpu() if lps else None, text=[o["instruction"] for o in obs])
 
+    FRAME_EVERY = rt.chunk_size // rt.num_video_frames  # 16 actions, 8 future frames: one frame after every 2nd action
+    FSZ = tuple(model.compact_wan.config.future_video_size)
+    import torch.nn.functional as F
+
+    @torch.no_grad()
+    def future_latent(cond_img, frames):
+        """SFT target, built as Efficient-WAM's dataset packer does: [condition frame, 8 future frames] resized to the
+        low-resolution future size (bilinear, antialiased), VAE-encoded together, condition latent frame dropped.
+        cond_img: (B, 3, H, W) float in [0, 1]; frames: (B, 8, 3, H, W) uint8. Returns (B, 48, 2, h, w) bf16."""
+        x = torch.cat([cond_img.float().unsqueeze(1), frames.float() / 255.0], 1)
+        B, T = x.shape[:2]
+        x = F.interpolate(x.flatten(0, 1), size=FSZ, mode="bilinear", align_corners=False, antialias=True)
+        x = (x.view(B, T, 3, *FSZ) * 2.0 - 1.0).permute(0, 2, 1, 3, 4).to(torch.bfloat16)
+        lat = model.compact_wan.encode_video(x)
+        lat = lat if torch.is_tensor(lat) else torch.stack(list(lat))
+        return lat[:, :, 1:].contiguous()
+
     def rollout(specs, sde=True, collect=True):
         """specs: one (task, step limit, seed, instruction type) per env. Returns stats, chunk data, trajectory index of every chunk, success."""
-        r = dict(t_reset=0., t_policy=0., t_env=0.)
+        r = dict(t_reset=0., t_policy=0., t_env=0., t_vae=0.)
         t = time.time(); rs = envs.reset(specs); r["t_reset"] = time.time() - t
         obs = {i: x["obs"] for i, x in enumerate(rs)}
         succ, data, traj = np.zeros(len(specs)), [], []
         lim, n = math.ceil(max(x[1] for x in specs) / rt.chunk_size) + 1, 0
         while obs and n < lim:
             ids = sorted(obs)
+            frames = collect and a.sft and frame_rng.random_sample() < a.sft_frame_frac
             torch.cuda.synchronize(); t = time.time()
             acts, d = act([obs[i] for i in ids], sde); torch.cuda.synchronize(); r["t_policy"] += time.time() - t
             if collect: data.append(d); traj += ids
-            t = time.time(); out = envs.step(ids, list(acts)); r["t_env"] += time.time() - t
+            t = time.time(); out = envs.step(ids, [(x, FRAME_EVERY) for x in acts] if frames else list(acts)); r["t_env"] += time.time() - t
+            if frames:
+                t = time.time()
+                cimg = torch.from_numpy(np.stack([obs[i]["image"] for i in ids])).cuda()
+                fr = torch.from_numpy(np.stack([o["frames"] for o in out])).cuda()
+                d["fut"] = future_latent(cimg, fr).cpu(); torch.cuda.synchronize(); r["t_vae"] += time.time() - t
+            elif collect and a.sft:
+                d["fut"] = torch.zeros((len(ids),) + zshape, dtype=torch.bfloat16)
+            if collect and a.sft: d["has_fut"] = torch.full((len(ids),), bool(frames))
             obs = {}
             for i, o in zip(ids, out):
                 if o["done"]: succ[i] = o["success"]
@@ -279,9 +326,11 @@ def main():
         r["rounds"] = n; r["instruction"] = rs[0]["obs"]["instruction"]; r["real_seed"] = [x["seed"] for x in rs]
         b = None
         if collect:
-            b = {k: torch.cat([d[k] for d in data]) for k in ("cond", "z", "state", "chain", "lp")}
+            b = {k: torch.cat([d[k] for d in data]) for k in KEYS}
             b["text"] = sum([d["text"] for d in data], [])
         return r, b, np.array(traj), succ
+    KEYS = ("cond", "z", "state", "chain", "lp") + (("fut", "has_fut") if a.sft else ())
+    frame_rng = np.random.RandomState(7919 + a.rng)  # separate from the torch RNG: rendering frames changes no rollout
 
     def chunk_logp(b, idx):
         chain = b["chain"][idx].cuda()
@@ -361,12 +410,24 @@ def main():
             log(f"BC eval {tk} {bc_res[tk]['success']:.3f} env {bc_res[tk]['t_env']:.0f}s policy {bc_res[tk]['t_policy']:.0f}s reset {bc_res[tk]['t_reset']:.0f}s rounds {bc_res[tk]['rounds']}")
         res["bc_eval"] = bc_res; save(); envs.close(); log("ALL_DONE"); return
 
-    for _, p in act_p: p.requires_grad_(a.mode in ("action", "both"))
-    for _, p in vid_p: p.requires_grad_(a.mode in ("video", "both"))
-    train = [(n, p) for n, p in act_p + vid_p if p.requires_grad]
+    # RL trains rl_names, SFT trains sft_names. In sft_rl the two sets are disjoint (action expert / video model) and
+    # each phase freezes the other set: video tokens attend to action tokens, so without that the SFT loss would also
+    # move the action expert, and the RL loss the video model (through the two joint denoising steps).
+    rl_names = {n for n, _ in (act_p if a.mode in ("action", "both", "sft_rl") else []) + (vid_p if a.mode in ("video", "both") else [])}
+    sft_names = {n for n, _ in vid_p} if a.sft else set()
+    train = [(n, p) for n, p in act_p + vid_p if n in rl_names | sft_names]
     res["n_train"] = nparam(train)
     masters = [p.detach().float().clone().requires_grad_(True) for _, p in train]  # fp32 copies: bf16 weights would lose small updates
-    opt = torch.optim.AdamW(masters, lr=a.lr, weight_decay=0.0, betas=(0.9, 0.95))
+    M = {n: m for (n, _), m in zip(train, masters)}
+    rl_pairs = [(M[n], p) for n, p in train if n in rl_names]
+    sft_pairs = [(M[n], p) for n, p in train if n in sft_names]
+    opt = torch.optim.AdamW([m for m, _ in rl_pairs], lr=a.lr, weight_decay=0.0, betas=(0.9, 0.95)) if rl_pairs else None
+    opt_sft = torch.optim.AdamW([m for m, _ in sft_pairs], lr=a.sft_lr, weight_decay=0.0, betas=(0.9, 0.95)) if sft_pairs else None
+    opts = [o for o in (opt, opt_sft) if o is not None]
+    def trainable(pairs):
+        on = {id(p) for _, p in pairs}
+        for _, p in act_p + vid_p: p.requires_grad_(id(p) in on)
+    trainable(rl_pairs or sft_pairs)
     bc_masters = None
     os.makedirs(a.ckpt_dir, exist_ok=True)
     latest = os.path.join(a.ckpt_dir, "latest.pt")
@@ -406,13 +467,15 @@ def main():
 
     def move(dev):
         for m in masters: m.data = m.data.to(dev)
-        for st in opt.state.values():
-            for k, v in st.items():
-                if torch.is_tensor(v) and v.dim() > 0: st[k] = v.to(dev)
+        for op in opts:
+            for st in op.state.values():
+                for k, v in st.items():
+                    if torch.is_tensor(v) and v.dim() > 0: st[k] = v.to(dev)
         torch.cuda.empty_cache()
-    big = a.mode in ("video", "both"); park = big and a.park
+    big = a.mode in ("video", "both", "sft", "sft_rl"); park = big and a.park
 
     def update(b, adv, idx_all, rng):
+        trainable(rl_pairs)
         torch.cuda.reset_peak_memory_stats(); torch.cuda.synchronize(); t = time.time()
         perm = rng.permutation(idx_all)
         micros = [perm[k:k + a.micro].tolist() for k in range(0, len(perm), a.micro)]
@@ -437,10 +500,10 @@ def main():
             kls.append(kl); clipf.append(cf)
             if kl > a.max_kl:
                 model.zero_grad(set_to_none=True); o["kl_stop"] = s // acc; break
-            for m, (_, p) in zip(masters, train):
+            for m, p in rl_pairs:
                 m.grad = None if p.grad is None else p.grad.float()
                 p.grad = None
-            g = float(torch.nn.utils.clip_grad_norm_(masters, 1.0)); gn.append(g)
+            g = float(torch.nn.utils.clip_grad_norm_([m for m, _ in rl_pairs], 1.0)); gn.append(g)
             if not math.isfinite(g): raise RuntimeError("non-finite gradient")
             opt.step(); push()
             for m in masters: m.grad = None
@@ -448,6 +511,56 @@ def main():
         o.update(t_update=time.time() - t, peak_gb=torch.cuda.max_memory_allocated() / 1e9, n_chunk=len(perm), n_step=len(gn),
                  grad_norm=float(np.mean(gn)) if gn else 0.0, kl=kls[:1] + kls[-1:] + [float(np.max(kls))], clip_frac=float(np.mean(clipf)))
         return o
+
+    def train_sched():  # Efficient-WAM's training schedulers: 1000 steps, shift 5, for both video and action
+        s = FlowMatchScheduler(shift=5.0, sigma_min=0.0, extra_one_step=True); s.set_timesteps(num_inference_steps=1000, training=True)
+        return s.timesteps.cuda(), s.sigmas.cuda()
+    vt_tr, vs_tr = train_sched(); at_tr, as_tr = train_sched()
+
+    def sft_loss(b, idx):
+        """Video flow-matching loss of Efficient-WAM training (train/video_action_trainer.py), on rollout data: predict
+        the velocity (noise - clean) of the noised future latents. The action input is the executed chunk, noised at
+        an independent random time, as in training (the video tokens attend to the action tokens)."""
+        B = len(idx)
+        clean = b["fut"][idx].cuda()
+        tv = torch.randint(0, len(vt_tr), (B,), device="cuda")
+        sig = vs_tr[tv].to(clean.dtype).view(B, 1, 1, 1, 1)
+        noise = torch.randn_like(clean)
+        noisy, target = clean * (1 - sig) + noise * sig, noise - clean
+        act0 = b["chain"][idx][:, -1].cuda()
+        ta = torch.randint(0, len(at_tr), (B,), device="cuda")
+        asg = as_tr[ta].float().view(B, 1, 1)
+        noisy_a = act0 * (1 - asg) + torch.randn_like(act0) * asg
+        o = run_step(model, {"video_t": vt_tr[tv].to(torch.bfloat16), "initial_state": b["state"][idx].cuda(), "noisy_actions": noisy_a,
+                             "action_t": at_tr[ta].float(), "text_embeddings": [text_emb(b["text"][i]) for i in idx],
+                             "condition_latent": b["cond"][idx].cuda(), "future_latent": noisy})
+        return F.mse_loss(o["video_pred"].float(), target.float())
+
+    def sft_update(b, idx_all, rng):
+        trainable(sft_pairs)
+        torch.cuda.reset_peak_memory_stats(); torch.cuda.synchronize(); t = time.time()
+        gn, losses = [], []
+        for _ in range(a.sft_epochs):
+            perm = rng.permutation(idx_all)
+            for s in range(0, len(perm) - a.mb + 1, a.mb):  # full mini-batches only
+                mbi, tot = perm[s:s + a.mb], 0.0
+                for q in range(0, a.mb, a.sft_micro):
+                    idx = mbi[q:q + a.sft_micro].tolist()
+                    loss = sft_loss(b, idx); (loss * len(idx) / a.mb).backward(); tot += float(loss.detach()) * len(idx) / a.mb
+                losses.append(tot)
+                for m, p in sft_pairs:
+                    m.grad = None if p.grad is None else p.grad.float()
+                    p.grad = None
+                model.zero_grad(set_to_none=True)
+                g = float(torch.nn.utils.clip_grad_norm_([m for m, _ in sft_pairs], 1.0)); gn.append(g)
+                if not math.isfinite(g): raise RuntimeError("non-finite SFT gradient")
+                opt_sft.step(); push()
+                for m, _ in sft_pairs: m.grad = None
+        torch.cuda.synchronize()
+        # sft_loss_first is measured on this iteration's fresh rollouts before any step on them: a held-out estimate
+        return dict(t_sft=time.time() - t, sft_peak_gb=torch.cuda.max_memory_allocated() / 1e9, sft_steps=len(gn), sft_chunks=len(idx_all),
+                    sft_loss_first=losses[0] if losses else None, sft_loss=float(np.mean(losses)) if losses else None,
+                    sft_loss_last=losses[-1] if losses else None, sft_grad_norm=float(np.mean(gn)) if gn else 0.0)
 
     def run_eval():
         if park: move("cpu")
@@ -482,32 +595,42 @@ def main():
             if converged(it): log("CONVERGED at iteration", it); break
         if it == a.iters: break
         t0 = time.time(); rng = np.random.RandomState(1000 * (a.rng + 1) + it); torch.manual_seed(1000 * (a.rng + 1) + it)
-        seeds = [(t, SEEDS[t][0][(it * a.groups_per_task + j) % len(SEEDS[t][0])]) for j in range(a.groups_per_task) for t in train_tasks]
-        roll, parts, advs, succs = [], [], [], []
+        seeds = [(t, SEEDS[t][0][(a.seed_offset + it * a.groups_per_task + j) % len(SEEDS[t][0])]) for j in range(a.groups_per_task) for t in train_tasks]
+        roll, parts, advs, succs, csucc = [], [], [], [], []
         if park: move("cpu")
         torch.cuda.empty_cache()
         for tk, sd in seeds:
             r, b, traj, succ = rollout([(tk, LIM[tk], sd, "seen")] * a.n_env)
             roll.append(r); succs.append(succ)
             av = (succ - succ.mean()) / (succ.std() + 1e-6) if succ.std() > 0 else np.zeros(a.n_env)
-            parts.append(b); advs.append(av[traj])
-        b = {k: torch.cat([p[k] for p in parts]) for k in ("cond", "z", "state", "chain", "lp")}
+            parts.append(b); advs.append(av[traj]); csucc.append(succ[traj])
+        b = {k: torch.cat([p[k] for p in parts]) for k in KEYS}
         b["text"] = sum([p["text"] for p in parts], [])
         adv = np.concatenate(advs); use = np.nonzero(adv)[0]  # groups that all succeed or all fail carry no signal
         n_used_all = len(use)
         if len(use) > a.max_chunks: use = rng.choice(use, a.max_chunks, replace=False)
         o = dict(it=it, n_signal_chunk=n_used_all, seeds=seeds, success=[float(x.mean()) for x in succs], t_rollout=time.time() - t0, n_total_chunk=len(adv),
-                 rss=envs.rss, t_reset=sum(x["t_reset"] for x in roll), t_policy=sum(x["t_policy"] for x in roll), t_env=sum(x["t_env"] for x in roll))
+                 rss=envs.rss, t_reset=sum(x["t_reset"] for x in roll), t_policy=sum(x["t_policy"] for x in roll), t_env=sum(x["t_env"] for x in roll),
+                 t_vae=sum(x["t_vae"] for x in roll))
         o["gpu_peak_rollout"] = gpu_peak()
         if big: envs.stop()
         if park: move("cuda")
-        if len(use) >= a.mb: o.update(update(b, adv, use, rng))
-        else: o["skipped"] = True
+        if a.rl:
+            if len(use) >= a.mb: o.update(update(b, adv, use, rng))
+            else: o["skipped"] = True
+        if a.sft:  # after the RL step, so RL's importance ratios use the video model the rollouts were made with
+            ok = b["has_fut"].numpy() & (np.concatenate(csucc) > 0 if a.sft_data == "success" else True)
+            sidx = np.nonzero(ok)[0]
+            if len(sidx) > a.max_chunks: sidx = rng.choice(sidx, a.max_chunks, replace=False)
+            if len(sidx) >= a.mb: o.update(sft_update(b, sidx, rng))
+            else: o["sft_skipped"] = True
         o["gpu_peak_update"] = gpu_peak()
         del b, parts
         res["iters"].append(o); save()
         log("ITER", it, {k: (round(v, 4) if isinstance(v, float) else v) for k, v in o.items() if k != "seeds"})
         if (it + 1) % a.save_every == 0 or it + 1 == a.iters: save_ckpt(it + 1, latest)
+        if a.iters_cap and it + 1 - start >= a.iters_cap:
+            envs.close(); save(); log("ITERS_CAP reached, no final evaluation"); return
     run_eval()
     envs.close(); save(); log("ALL_DONE", f"{time.time() - t_start:.0f}s")
 

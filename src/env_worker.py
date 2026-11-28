@@ -74,6 +74,9 @@ def worker(conn, idx, task, step_lim, randomized, instruction_type, camera_near)
             return dict(image=img.transpose(2, 0, 1), instruction=instr,
                         state=np.asarray(raw["joint_action"]["vector"], np.float32))
 
+        def img8(raw):  # the policy's composite image as uint8 CHW (exact: pack() divides uint8 by 255)
+            return np.round(pack(raw)["image"] * 255).astype(np.uint8)
+
         conn.send(("ready", None))
         while True:
             cmd, arg = conn.recv()
@@ -104,19 +107,34 @@ def worker(conn, idx, task, step_lim, randomized, instruction_type, camera_near)
                 env.instruction = instr
                 conn.send(("ok", dict(obs=pack(env.get_obs()), seed=seed + k, t=time.time() - t0)))
             elif cmd == "step":
+                # arg: actions, or (actions, frame_every). frame_every > 0 also returns the composite image after
+                # every frame_every-th action (the video model's future frames: Efficient-WAM trains on the frame
+                # after actions 2, 4, ..., 16 of a chunk). Frames missing after the episode ends repeat the last one.
+                acts, every = arg if isinstance(arg, tuple) else (arg, 0)
+                frames, t_frames, last = [], 0.0, None  # last: raw obs rendered after the final action
                 if official:  # one action at a time, as in RoboTwin's script/eval_policy.py
-                    for x in np.asarray(arg, np.float64):
+                    acts = np.asarray(acts, np.float64)
+                    for j, x in enumerate(acts):
                         if env.eval_success or env.take_action_cnt >= env.step_lim: break
                         env.take_action(x, action_type="qpos")
+                        if every and (j + 1) % every == 0:
+                            tf = time.time(); raw = env.get_obs(); frames.append(img8(raw)); t_frames += time.time() - tf
+                            last = raw if j + 1 == len(acts) else None
                     info = dict(success=bool(env.eval_success))
                     done = info["success"] or env.take_action_cnt >= env.step_lim
                 else:  # RLinf: the whole chunk as one compressed, downsampled path
-                    r, term, trunc, info = env.gen_sparse_reward_data(np.asarray(arg, np.float64))
+                    assert not every, "frames need --exec official"
+                    r, term, trunc, info = env.gen_sparse_reward_data(np.asarray(acts, np.float64))
                     done = bool(term[0]) or bool(trunc[0])
                 t1 = time.time()
-                conn.send(("ok", dict(obs=None if done else pack(env.get_obs()), done=done,
+                if every:
+                    want = len(acts) // every
+                    if len(frames) < want:
+                        frames += [img8(env.get_obs()) if not frames else frames[-1]] * (want - len(frames))
+                    frames = np.stack(frames)
+                conn.send(("ok", dict(obs=None if done else pack(last if last is not None else env.get_obs()), done=done,
                                       success=bool(info["success"]), t=time.time() - t0,
-                                      t_render=time.time() - t1)))
+                                      t_render=time.time() - t1 + t_frames, frames=frames if every else None)))
             else:
                 break
     except Exception:
