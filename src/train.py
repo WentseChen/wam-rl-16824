@@ -39,6 +39,8 @@ def get_args():
     p.add_argument("--eta", type=float, default=0.3)
     p.add_argument("--smin", type=float, default=0.02)
     p.add_argument("--lr", type=float, default=1e-6)
+    p.add_argument("--video_lr", type=float, default=None, help="RL lr of the video model (both mode); default = --lr. In both "
+                   "mode FPO/ReinFlow drifted far faster than on the action head alone (iteration-1 KL 17 vs 0.03 for FPO)")
     p.add_argument("--mb", type=int, default=16)
     p.add_argument("--micro", type=int, default=0, help="0 = fastest that fits next to 8 simulators on 48 GB: action 16, video 8, both 4")
     p.add_argument("--ckpt", type=int, default=2, help="0 none, 1 all steps, 2 joint video-action steps, 3 cached action steps")
@@ -52,6 +54,28 @@ def get_args():
     p.add_argument("--sft_micro", type=int, default=8)
     p.add_argument("--sft_frame_frac", type=float, default=0.5, help="fraction of rollout rounds that render the 8 future frames "
                    "(ray-traced, ~3 s each per env, ~6x the simulation time when every round renders); SFT uses only those chunks")
+    p.add_argument("--algo", choices=["grpo", "reinflow", "fpo"], default="grpo", help="RL update rule for the RL modes: "
+                   "grpo = Flow-GRPO (fixed SDE noise, per-step ratio); reinflow = learned noise head, Euler steps, joint chain ratio; "
+                   "fpo = flow policy optimization, ratio from the flow-matching loss of the executed action")
+    p.add_argument("--rf_smin", type=float, default=0.01, help="ReinFlow noise std bounds (normalized actions). The paper's "
+                   "pixel-task 0.05-0.10 (1-4 steps) failed every rollout here (10 steps); 0.01-0.02 keeps rollout success at the "
+                   "GRPO sampler's level (smoke seed: 6/8 vs 0/8; 0.02-0.04 gave 3/8)")
+    p.add_argument("--rf_smax", type=float, default=0.02)
+    p.add_argument("--rf_lr", type=float, default=1e-4, help="ReinFlow noise head lr (at the actor's 1e-6 the zero-init head "
+                   "never moved: sigma stayed 0.0150 for 12 iterations)")
+    p.add_argument("--rf_ratio", choices=["step", "joint"], default="step", help="ReinFlow importance ratio: joint = the "
+                   "paper's product over the denoising chain; step = per denoising step, as Flow-GRPO. Joint over 10 steps x 224 "
+                   "values at noise 0.015 left [1-clip, 1+clip] after one optimizer step for 31 of 32 mini-batches")
+    p.add_argument("--rf_clip", type=float, default=None, help="ReinFlow PPO clip; default 0.2 (step ratio) or 0.001 (joint ratio, "
+                   "the ReinFlow docs for visual manipulation)")
+    p.add_argument("--rf_ent", type=float, default=0.0, help="ReinFlow entropy coefficient (on mean log std)")
+    p.add_argument("--fpo_n", type=int, default=8, help="FPO Monte Carlo (tau, eps) samples per chunk")
+    p.add_argument("--fpo_clip", type=float, default=0.05)
+    p.add_argument("--fpo_ratio", choices=["sample", "chunk"], default="sample", help="FPO importance ratio: chunk = FPO's one "
+                   "ratio per chunk from the Monte Carlo mean loss; sample = FPO++'s one ratio per (tau, eps) sample, each clipped alone")
+    p.add_argument("--dual_clip", type=float, default=None, help="dual-clip PPO: for negative advantages the objective is at most "
+                   "this times the advantage, so a ratio far above 1 stops dominating the gradient; default 3 for fpo and reinflow, "
+                   "off (0) for grpo. Without it fpo/reinflow gradient norms reached 1e9-1e15 before clipping")
     p.add_argument("--iters_cap", type=int, default=0, help="debug: stop after this many iterations, skip the final evaluation")
     p.add_argument("--seed_offset", type=int, default=0, help="debug: start the training-seed schedule at this index")
     p.add_argument("--train_tasks", default="handover_mic,stack_blocks_three")
@@ -66,7 +90,9 @@ def get_args():
     p.add_argument("--val_n", type=int, default=24, help="validation seeds per training task")
     p.add_argument("--patience", type=int, default=3, help="converged: the last so many validations brought no new best")
     p.add_argument("--min_iters", type=int, default=24)
-    p.add_argument("--max_kl", type=float, default=0.05, help="stop the iteration when a mini-batch exceeds it")
+    p.add_argument("--max_kl", type=float, default=None, help="stop the iteration when a mini-batch exceeds it; default 0.05, "
+                   "off for fpo and reinflow, which rely on their clip as in their papers (both ratios move far faster than Flow-GRPO's "
+                   "per-step ratio: one step at lr 1e-6 exceeded 0.05 for reinflow with noise 0.01-0.02)")
     p.add_argument("--rng", type=int, default=0)
     p.add_argument("--park", type=int, default=1, help="0: the optimizer state stays on the GPU during rollouts (less host memory)")
     p.add_argument("--exec", choices=["official", "chunk"], default="official", help="how a 16-action chunk is executed")
@@ -81,6 +107,13 @@ def get_args():
     assert a.mb % a.micro == 0 and a.mb % a.sft_micro == 0
     a.rl = a.mode in ("action", "video", "both", "sft_rl")
     a.sft = a.mode in ("sft", "sft_rl")
+    if a.algo == "reinflow":
+        a.skip_last = 0  # ReinFlow injects noise at every step; the executed action is the noisy last sample
+        a.recompute = 1  # old log-probs from the training forward: rollout-vs-training bf16 differences, summed over the
+                         # joint chain, put the ratio ~2 nats off before any step (smoke test, noise 0.01-0.02)
+    if a.rf_clip is None: a.rf_clip = 0.2 if a.rf_ratio == "step" else 0.001
+    if a.dual_clip is None: a.dual_clip = 3.0 if a.algo in ("fpo", "reinflow") else 0.0
+    if a.max_kl is None: a.max_kl = math.inf if a.algo in ("fpo", "reinflow") else 0.05
     assert not a.sft or a.exec == "official", "video SFT targets need --exec official"
     return a
 
@@ -199,8 +232,9 @@ def main():
     fh, fw = [x // 16 for x in model.compact_wan.config.future_video_size]
     zshape = (48, rt.num_video_frames // 4, fh, fw)
 
-    def mean_std(x, v, k):
+    def mean_std(x, v, k, sig=None):
         s, sn = asig[k], asig[k + 1]
+        if sig is not None: return x + (sn - s) * v, sig  # ReinFlow: Euler step plus learned noise
         x0, eps = x - s * v, x + (1 - s) * v
         std = max(a.eta * sn, a.smin)
         m = (1 - sn) * x0 + math.sqrt(max(sn * sn - std * std, 0.0)) * eps
@@ -233,9 +267,24 @@ def main():
             x = get_x(k, v)
         return out
 
-    def logp_of(v, x, xn, k):
-        m, std = mean_std(x, v, k)
-        return (-((xn - m) ** 2) / (2 * std * std) - math.log(std) - 0.5 * math.log(2 * math.pi)).sum((1, 2))
+    def logp_of(v, x, xn, k, sig=None):
+        m, std = mean_std(x, v, k, sig)
+        lstd = torch.log(std) if torch.is_tensor(std) else math.log(std)
+        return (-((xn - m) ** 2) / (2 * std * std) - lstd - 0.5 * math.log(2 * math.pi)).sum((1, 2))
+
+    # ReinFlow noise head: reads the features the action head's output layer reads (detached, so it is a separate
+    # small network), bounded to [rf_smin, rf_smax] with Tanh; zero init = the middle of the range
+    FEATS, CAPTURE, RF_STAT = [], [False], {}
+    noise_head = None
+    if a.algo == "reinflow":
+        out_layer = model.action_expert.decoder.action_head
+        noise_head = torch.nn.Linear(out_layer[0].in_features, 14).cuda().float()
+        torch.nn.init.zeros_(noise_head.weight); torch.nn.init.zeros_(noise_head.bias)
+        out_layer.register_forward_pre_hook(lambda mod, inp: FEATS.append(inp[0]) if CAPTURE[0] else None)
+    def rf_sigma(f):
+        trim = f.shape[1] - model.action_expert.config.num_registers
+        h = torch.tanh(noise_head(f[:, 1:trim].detach().float()))
+        return a.rf_smin + (a.rf_smax - a.rf_smin) * (h + 1) / 2
 
     text_cache = torch.load(a.text_cache) if os.path.exists(a.text_cache) else {}
     text_cache = {k: v.cuda() for k, v in text_cache.items()}
@@ -268,13 +317,16 @@ def main():
             if k < 0:
                 chain.append(torch.randn(B, rt.chunk_size, 14, device="cuda"))
             else:
-                m, std = mean_std(chain[-1], v, k)
                 last = not sde or (a.skip_last and k == K - 1)
+                sig = rf_sigma(FEATS[-1]) if noise_head is not None and not last else None
+                m, std = mean_std(chain[-1], v, k, sig)
                 if last: m = chain[-1] + (asig[k + 1] - asig[k]) * v
                 chain.append(m if last else m + std * torch.randn_like(m))
-                if not last: lps.append(logp_of(v, chain[-2], chain[-1], k))
+                if not last: lps.append(logp_of(v, chain[-2], chain[-1], k, sig))
             return chain[-1]
-        velocities(cond, z, state, text, get_x, False)
+        FEATS.clear(); CAPTURE[0] = noise_head is not None
+        try: velocities(cond, z, state, text, get_x, False)
+        finally: CAPTURE[0] = False; FEATS.clear()
         a_env = rt.action_normalizer.denormalize(chain[-1]).float().cpu().numpy()
         return a_env, dict(cond=cond.cpu(), z=z.cpu(), state=state.cpu(), chain=torch.stack(chain, 1).cpu(),
                            lp=torch.stack(lps, 1).cpu() if lps else None, text=[o["instruction"] for o in obs])
@@ -334,9 +386,16 @@ def main():
 
     def chunk_logp(b, idx):
         chain = b["chain"][idx].cuda()
-        vs = velocities(b["cond"][idx].cuda(), b["z"][idx].cuda(), b["state"][idx].cuda(),
-                        [text_emb(b["text"][i]) for i in idx], lambda k, v: chain[:, k + 1], True)
-        return torch.stack([logp_of(v, chain[:, k], chain[:, k + 1], k) for k, v in enumerate(vs)], 1)
+        FEATS.clear(); CAPTURE[0] = noise_head is not None
+        try:
+            vs = velocities(b["cond"][idx].cuda(), b["z"][idx].cuda(), b["state"][idx].cuda(),
+                            [text_emb(b["text"][i]) for i in idx], lambda k, v: chain[:, k + 1], True)
+            sigs = [rf_sigma(FEATS[k]) for k in range(len(vs))] if noise_head is not None else [None] * len(vs)
+        finally: CAPTURE[0] = False; FEATS.clear()
+        if noise_head is not None:
+            RF_STAT["logstd"] = torch.stack([torch.log(x).mean() for x in sigs]).mean()
+            RF_STAT["sigma"] = float(torch.stack([x.mean() for x in sigs]).mean())
+        return torch.stack([logp_of(v, chain[:, k], chain[:, k + 1], k, sg) for k, (v, sg) in enumerate(zip(vs, sigs))], 1)
 
     LIM = dict(handover_mic=600, stack_blocks_three=1200, blocks_ranking_size=1200, handover_block=800)  # RoboTwin step limits
     rl = json.load(open(os.environ["SEEDS"]))
@@ -421,9 +480,13 @@ def main():
     M = {n: m for (n, _), m in zip(train, masters)}
     rl_pairs = [(M[n], p) for n, p in train if n in rl_names]
     sft_pairs = [(M[n], p) for n, p in train if n in sft_names]
-    opt = torch.optim.AdamW([m for m, _ in rl_pairs], lr=a.lr, weight_decay=0.0, betas=(0.9, 0.95)) if rl_pairs else None
+    vid_names = {n for n, _ in vid_p}
+    groups = [{"params": [M[n] for n, _ in train if n in rl_names and n not in vid_names], "lr": a.lr},
+              {"params": [M[n] for n, _ in train if n in rl_names and n in vid_names], "lr": a.video_lr if a.video_lr is not None else a.lr}]
+    opt = torch.optim.AdamW([g for g in groups if g["params"]], weight_decay=0.0, betas=(0.9, 0.95)) if rl_pairs else None
     opt_sft = torch.optim.AdamW([m for m, _ in sft_pairs], lr=a.sft_lr, weight_decay=0.0, betas=(0.9, 0.95)) if sft_pairs else None
-    opts = [o for o in (opt, opt_sft) if o is not None]
+    opt_rf = torch.optim.AdamW(noise_head.parameters(), lr=a.rf_lr, weight_decay=0.0, betas=(0.9, 0.95)) if noise_head is not None else None
+    opts = [o for o in (opt, opt_sft, opt_rf) if o is not None]
     def trainable(pairs):
         on = {id(p) for _, p in pairs}
         for _, p in act_p + vid_p: p.requires_grad_(id(p) in on)
@@ -442,7 +505,8 @@ def main():
         want = sum(m.numel() for m in masters) * 4
         for k in range(4):
             try:
-                torch.save(dict(it=it, names=[n for n, _ in train], masters=[m.detach().cpu() for m in masters], iters=res["iters"], evals=res["evals"]), tmp)
+                torch.save(dict(it=it, names=[n for n, _ in train], masters=[m.detach().cpu() for m in masters], iters=res["iters"], evals=res["evals"],
+                                **({"noise_head": noise_head.state_dict()} if noise_head is not None else {})), tmp)
                 with open(tmp, "rb") as f: os.fsync(f.fileno())
                 ok = os.path.getsize(tmp) > want and zipfile.is_zipfile(tmp)
                 if ok:
@@ -463,6 +527,7 @@ def main():
         with torch.no_grad():
             for m, v in zip(masters, c["masters"]): m.copy_(v.to(m.device))
         push(); start, res["iters"], res["evals"] = c["it"], c["iters"], c["evals"]
+        if noise_head is not None: noise_head.load_state_dict(c["noise_head"])
         log("resumed at iteration", start); del c
 
     def move(dev):
@@ -485,6 +550,12 @@ def main():
             dr = torch.cat([ol - b["lp"][m].cuda() for ol, m in zip(olds, micros)])
             o["rollout_vs_recompute"] = float((dr.exp() - 1).abs().mean())
         else: olds = [b["lp"][m].cuda() for m in micros]  # bf16 rollout and training forward agree to about 1% in the ratio
+        if a.algo == "fpo":  # the same (tau, eps) for the old and the new loss; old = the rollout weights, before any step
+            gen = torch.Generator(device="cuda"); gen.manual_seed(int(rng.randint(2 ** 31)))
+            mc = [(torch.randint(0, len(at_tr), (len(m), a.fpo_n), device="cuda", generator=gen),
+                   torch.randn(len(m), a.fpo_n, rt.chunk_size, 14, device="cuda", generator=gen)) for m in micros]
+            with torch.no_grad(): olds = [fpo_loss(b, m, *mc[j]) for j, m in enumerate(micros)]
+        clip = {"grpo": a.clip, "reinflow": a.rf_clip, "fpo": a.fpo_clip}[a.algo]
         torch.cuda.synchronize(); o["t_recompute"] = time.time() - t
         acc, t = max(1, a.mb // a.micro), time.time()
         gn, kls, clipf = [], [], []
@@ -492,14 +563,29 @@ def main():
             group = micros[s:s + acc]; n_tot = sum(len(m) for m in group); kl = cf = 0.0
             for q, idx in enumerate(group):
                 ad = torch.tensor(adv[idx], device="cuda", dtype=torch.float32)[:, None]
-                lr = chunk_logp(b, idx) - olds[s + q]; ratio = lr.exp()
-                loss = -torch.min(ratio * ad, ratio.clamp(1 - a.clip, 1 + a.clip) * ad).mean() * len(idx) / n_tot
-                loss.backward()
-                kl += float((ratio - 1 - lr).mean().detach()) * len(idx) / n_tot
-                cf += float(((ratio - 1).abs() > a.clip).float().mean()) * len(idx) / n_tot
+                if a.algo == "fpo":
+                    lr = olds[s + q] - fpo_loss(b, idx, *mc[s + q])  # (B, fpo_n): one ratio per Monte Carlo sample
+                    if a.fpo_ratio == "chunk": lr = lr.mean(1, keepdim=True)  # FPO: one ratio per chunk
+                    lr_kl = lr
+                else:
+                    lr = chunk_logp(b, idx) - olds[s + q]; lr_kl = lr  # (B, steps)
+                    if a.algo == "reinflow" and a.rf_ratio == "joint": lr = lr.sum(1, keepdim=True)  # joint ratio over the chain
+                if s + q == 0: o["ratio0_err"] = float(lr.detach().abs().mean())  # |log ratio| before any step: numerical noise only
+                lr = lr.clamp(-20, 20)  # no float overflow without a KL stop; samples this far out drop from the gradient
+                lr_kl = lr_kl.clamp(-20, 20)
+                ratio, rk = lr.exp(), lr_kl.exp()
+                obj = torch.min(ratio * ad, ratio.clamp(1 - clip, 1 + clip) * ad)
+                if a.dual_clip: obj = torch.where(ad < 0, torch.max(obj, a.dual_clip * ad), obj)
+                loss = -obj.mean()
+                if a.algo == "reinflow" and a.rf_ent: loss = loss - a.rf_ent * RF_STAT["logstd"]
+                (loss * len(idx) / n_tot).backward()
+                kl += float((rk - 1 - lr_kl).mean().detach()) * len(idx) / n_tot  # per denoising step for grpo/reinflow
+                cf += float(((ratio - 1).abs() > clip).float().mean()) * len(idx) / n_tot
             kls.append(kl); clipf.append(cf)
             if kl > a.max_kl:
-                model.zero_grad(set_to_none=True); o["kl_stop"] = s // acc; break
+                model.zero_grad(set_to_none=True); o["kl_stop"] = s // acc
+                if opt_rf: opt_rf.zero_grad(set_to_none=True)
+                break
             for m, p in rl_pairs:
                 m.grad = None if p.grad is None else p.grad.float()
                 p.grad = None
@@ -507,6 +593,9 @@ def main():
             if not math.isfinite(g): raise RuntimeError("non-finite gradient")
             opt.step(); push()
             for m in masters: m.grad = None
+            if opt_rf:
+                o["rf_grad_norm"] = float(torch.nn.utils.clip_grad_norm_(noise_head.parameters(), 1.0))
+                opt_rf.step(); opt_rf.zero_grad(set_to_none=True); o["rf_sigma"] = RF_STAT.get("sigma")
         torch.cuda.synchronize()
         o.update(t_update=time.time() - t, peak_gb=torch.cuda.max_memory_allocated() / 1e9, n_chunk=len(perm), n_step=len(gn),
                  grad_norm=float(np.mean(gn)) if gn else 0.0, kl=kls[:1] + kls[-1:] + [float(np.max(kls))], clip_frac=float(np.mean(clipf)))
@@ -516,6 +605,27 @@ def main():
         s = FlowMatchScheduler(shift=5.0, sigma_min=0.0, extra_one_step=True); s.set_timesteps(num_inference_steps=1000, training=True)
         return s.timesteps.cuda(), s.sigmas.cuda()
     vt_tr, vs_tr = train_sched(); at_tr, as_tr = train_sched()
+
+    def fpo_loss(b, idx, ti, eps):
+        """FPO: mean over Monte Carlo (tau, eps) of the flow-matching loss of the executed chunk a = chain[-1],
+        ||v(a_tau, tau) - (eps - a)||^2 (this model's velocity convention). The velocity at tau uses the video cache of
+        the policy's second (last) joint video-action step, recomputed from the stored rollout chain: the cache that
+        8 of the 10 inference steps read. Gradient reaches the video model through that cache (both mode)."""
+        B = len(idx); chain = b["chain"][idx].cuda(); a0 = chain[:, -1]
+        cond, state, vlat = b["cond"][idx].cuda(), b["state"][idx].cuda(), b["z"][idx].cuda()
+        text = [text_emb(b["text"][i]) for i in idx]
+        for k in range(KV):
+            o = run_step(model, {"video_t": vt[k].to(torch.bfloat16).expand(B), "initial_state": state, "noisy_actions": chain[:, k],
+                                 "action_t": at[k].expand(B).to(torch.float32), "text_embeddings": text, "condition_latent": cond,
+                                 "future_latent": vlat, "return_video_cache": True})
+            cache = o["video_cache"]; vlat = vlat + o["video_pred"] * (vsig[k + 1] - vsig[k])
+        ls = []
+        for i in range(ti.shape[1]):
+            sg, e = as_tr[ti[:, i]].float().view(B, 1, 1), eps[:, i]
+            v = run_step(model.forward_action_with_video_cache, {"video_cache": cache, "initial_state": state,
+                         "noisy_actions": a0 * (1 - sg) + e * sg, "action_t": at_tr[ti[:, i]].float()})["action_pred"].float()
+            ls.append(((v - (e - a0)) ** 2).sum((1, 2)))
+        return torch.stack(ls, 1)  # (B, fpo_n)
 
     def sft_loss(b, idx):
         """Video flow-matching loss of Efficient-WAM training (train/video_action_trainer.py), on rollout data: predict

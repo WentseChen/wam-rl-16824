@@ -4,6 +4,8 @@ Which part of a world-action model should RL update: the **action** expert, the 
 We fine-tune [Efficient-WAM-RT](https://github.com/jiajun613/Efficient-WAM) with Flow-GRPO (sparse success reward) on two RoboTwin 2.0 tasks and evaluate on four.
 
 > **Status (Nov 26, 09:20 ET): all experiments are finished.** The 12-iteration comparison is in Results; the runs to convergence are in [Longer runs](#longer-runs-to-convergence).
+>
+> **Nov 29:** runs on the Auton cluster added FPO, ReinFlow and video SFT next to GRPO; see [AUTON.md](AUTON.md). No RL method beat BC significantly.
 
 ## Results
 
@@ -121,6 +123,7 @@ About 37 GPU-hours in total (33 on RTX A6000, 3 on H200), over about 35 hours of
 - `port/` running on NCSA DeltaAI (GH200, aarch64)
 - `train.sbatch` Slurm job (downloads weights and assets to node-local disk)
 - `results/` per-seed evaluations and training curves; `python summarize.py` reprints the table and tests (run it from the repo root)
+- `AUTON.md`, `results/auton/`, `summarize_auton.py`: the Auton-cluster runs (GRPO, FPO, ReinFlow, video SFT)
 
 No weights or third-party source are included.
 
