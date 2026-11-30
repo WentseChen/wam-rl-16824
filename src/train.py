@@ -26,6 +26,9 @@ def get_args():
     p = argparse.ArgumentParser()
     p.add_argument("--clean", action="store_true")
     p.add_argument("--n_env", type=int, default=8)
+    p.add_argument("--train_spp", type=int, default=0, help="ray-tracing samples per pixel in training rollouts; 0 = RoboTwin's 32. Validation and test always use 32")
+    p.add_argument("--dapo", type=int, default=0, help="DAPO dynamic sampling: drop groups that all succeed or all fail and roll out fresh training seeds until groups_per_task groups carry signal, at most dapo * groups_per_task extra groups per iteration")
+    p.add_argument("--par", type=int, default=1, help="training groups rolled out at once (n_env * par simulators); validation and test stay n_env wide")
     p.add_argument("--eta", type=float, default=0.3)
     p.add_argument("--smin", type=float, default=0.02)
     p.add_argument("--lr", type=float, default=1e-6)
@@ -71,8 +74,10 @@ def get_args():
 class Envs:
     def __init__(self, a):
         self.a, self.ctx = a, mp.get_context("spawn")
-        self.c, self.p, self.nr, self.rss = [None] * a.n_env, [None] * a.n_env, [0] * a.n_env, []
-        self.spawn(range(a.n_env))
+        n = a.n_env * a.par
+        self.c, self.p, self.nr, self.rss = [None] * n, [None] * n, [0] * n, []
+        self.spp = 0
+        self.spawn(range(n))
 
     def spawn(self, ids):
         from env_worker import worker
@@ -84,6 +89,7 @@ class Envs:
                 self.p[i].join(20)
                 if self.p[i].is_alive(): self.p[i].kill(); self.p[i].join(20)
                 self.c[i].close()
+            os.environ["WAM_SPP"] = str(self.spp)  # read by the worker at start-up
             x, y = self.ctx.Pipe()
             pr = self.ctx.Process(target=worker, args=(y, i, None, None, not a.clean, "seen", a.camera_near), daemon=True)
             pr.start(); y.close(); self.c[i], self.p[i], self.nr[i] = x, pr, 0
@@ -97,7 +103,8 @@ class Envs:
             raise RuntimeError(f"env {i}:\n{r}")
         return r
 
-    def reset(self, seeds):
+    def reset(self, seeds, spp=0):
+        if spp != self.spp: self.stop(); self.spp = spp  # the render quality is fixed per simulator process
         old = [i for i in range(len(seeds)) if self.p[i] is None or self.nr[i] >= self.a.recycle]
         if old: self.spawn(old)
         for c, s in zip(self.c, seeds): c.send(("reset", s))
@@ -265,7 +272,7 @@ def main():
     def rollout(specs, sde=True, collect=True):
         """specs: one (task, step limit, seed, instruction type) per env. Returns stats, chunk data, trajectory index of every chunk, success."""
         r = dict(t_reset=0., t_policy=0., t_env=0.)
-        t = time.time(); rs = envs.reset(specs); r["t_reset"] = time.time() - t
+        t = time.time(); rs = envs.reset(specs, a.train_spp if collect else 0); r["t_reset"] = time.time() - t
         obs = {i: x["obs"] for i, x in enumerate(rs)}
         succ, data, traj = np.zeros(len(specs)), [], []
         lim, n = math.ceil(max(x[1] for x in specs) / rt.chunk_size) + 1, 0
@@ -476,14 +483,16 @@ def main():
         torch.cuda.empty_cache()
         # finished batches survive a preemption; held-out validation of iteration 0 (BC) is shared by all methods
         shared = a.heldout_val and it == 0
-        pf = os.path.join(os.path.dirname(a.ckpt_dir) if shared else a.ckpt_dir, "val0_bc_heldout.json" if shared else f"partial_val_{it}.json")
+        pf = os.path.join(a.ckpt_dir, f"partial_val_{it}.json")
         r = json.load(open(pf)) if os.path.exists(pf) else {}
         for tk in train_tasks:
-            sd, succ = (SEEDS[tk][2] if a.heldout_val else SEEDS[tk][0][:a.val_n]), r.get(tk, [])
+            sf = os.path.join(os.path.dirname(a.ckpt_dir), f"val0_bc_{tk}.json")  # one file per task: runs on different tasks write at the same time
+            sd = SEEDS[tk][2] if a.heldout_val else SEEDS[tk][0][:a.val_n]
+            succ = (json.load(open(sf)) if os.path.exists(sf) else []) if shared else r.get(tk, [])
             for s in range(len(succ), len(sd), a.n_env):
                 torch.manual_seed(20_000 + s)
                 succ += rollout([(tk, LIM[tk], x, "seen") for x in sd[s:s + a.n_env]], sde=False, collect=False)[3].tolist()
-                r[tk] = succ; write_json(r, pf)
+                r[tk] = succ; write_json(succ, sf) if shared else write_json(r, pf)
             r[tk] = succ
         mean = lambda d: float(np.mean([np.mean(v) for v in d.values()]))
         new_best = all(mean(r) > mean(d) for d in val.values())
@@ -504,17 +513,28 @@ def main():
         roll, parts, advs, succs = [], [], [], []
         if park: move("cpu")
         torch.cuda.empty_cache()
-        for tk, sd in seeds:
-            r, b, traj, succ = rollout([(tk, LIM[tk], sd, "seen")] * a.n_env)
-            roll.append(r); succs.append(succ)
-            av = (succ - succ.mean()) / (succ.std() + 1e-6) if succ.std() > 0 else np.zeros(a.n_env)
+        queue, n_sig, target = list(seeds), 0, len(seeds)
+        if a.dapo:  # spare seeds of this iteration, drawn from the other training seeds; own RNG so resumes repeat them
+            pool = [(t, x) for t in train_tasks for x in SEEDS[t][0] if (t, x) not in seeds]
+            spare = [pool[i] for i in np.random.RandomState(7_000 + it).permutation(len(pool))[:a.dapo * target]]
+        while queue:  # par groups share one rollout, advantages stay per group
+            grp, queue = queue[:a.par], queue[a.par:]
+            r, b, traj, succ = rollout([(tk, LIM[tk], sd, "seen") for tk, sd in grp for _ in range(a.n_env)])
+            roll.append(r); av = np.zeros(len(succ))
+            for j in range(len(grp)):
+                sc = succ[j * a.n_env:(j + 1) * a.n_env]; succs.append(sc)
+                if sc.std() > 0: av[j * a.n_env:(j + 1) * a.n_env] = (sc - sc.mean()) / (sc.std() + 1e-6); n_sig += 1
+            if a.dapo:  # keep only chunks of groups with signal, so the extra rollouts do not pile up in memory
+                keep = np.nonzero(av[traj])[0]; ki = torch.as_tensor(keep, dtype=torch.long)
+                b = {k: (v[ki.to(v.device)] if k != "text" else [v[i] for i in keep]) for k, v in b.items()}; traj = traj[keep]
+                if not queue and n_sig < target and spare: queue, spare = spare[:target - n_sig], spare[target - n_sig:]
             parts.append(b); advs.append(av[traj])
         b = {k: torch.cat([p[k] for p in parts]) for k in ("cond", "z", "state", "chain", "lp")}
         b["text"] = sum([p["text"] for p in parts], [])
         adv = np.concatenate(advs); use = np.nonzero(adv)[0]  # groups that all succeed or all fail carry no signal
         n_used_all = len(use)
         if len(use) > a.max_chunks: use = rng.choice(use, a.max_chunks, replace=False)
-        o = dict(it=it, n_signal_chunk=n_used_all, seeds=seeds, success=[float(x.mean()) for x in succs], t_rollout=time.time() - t0, n_total_chunk=len(adv),
+        o = dict(it=it, n_signal_chunk=n_used_all, seeds=seeds, n_groups=len(succs), n_signal_groups=n_sig, success=[float(x.mean()) for x in succs], t_rollout=time.time() - t0, n_total_chunk=len(adv),
                  rss=envs.rss, t_reset=sum(x["t_reset"] for x in roll), t_policy=sum(x["t_policy"] for x in roll), t_env=sum(x["t_env"] for x in roll))
         o["gpu_peak_rollout"] = gpu_peak()
         if big: envs.stop()

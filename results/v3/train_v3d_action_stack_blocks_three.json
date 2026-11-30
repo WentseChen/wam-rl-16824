@@ -1,0 +1,229 @@
+{
+ "args": {
+  "clean": false,
+  "n_env": 8,
+  "train_spp": 8,
+  "par": 1,
+  "eta": 0.3,
+  "smin": 0.02,
+  "lr": 1e-06,
+  "mb": 16,
+  "micro": 16,
+  "ckpt": 2,
+  "skip_last": 1,
+  "clip": 0.2,
+  "camera_near": 0.01,
+  "mode": "action",
+  "train_tasks": "stack_blocks_three",
+  "eval_tasks": "stack_blocks_three",
+  "iters": 36,
+  "groups_per_task": 4,
+  "n_train_seeds": 144,
+  "n_eval": 48,
+  "max_chunks": 1024,
+  "save_every": 1,
+  "val_every": 4,
+  "val_n": 24,
+  "patience": 3,
+  "min_iters": 36,
+  "heldout_val": 1,
+  "test_best": 0,
+  "lr_video": 0.0,
+  "sep_clip": 0,
+  "max_kl": 0.05,
+  "rng": 0,
+  "park": 1,
+  "exec": "official",
+  "recycle": 1,
+  "recompute": 0,
+  "text_cache": "$WAM_ROOT/ckpt/text_all.pt",
+  "ckpt_dir": "$WAM_ROOT/ckpt/v3d_action_stack_blocks_three",
+  "out": "$WAM_ROOT/logs/v3d_action_stack_blocks_three.json"
+ },
+ "t_env_start": 16.221985578536987,
+ "t_model_load": 25.706541776657104,
+ "n_action": 139003406,
+ "n_video": 849201344,
+ "n_other": 0,
+ "dtype_action": "torch.float32",
+ "dtype_video": "torch.bfloat16",
+ "n_train": 139003406,
+ "iters": [
+  {
+   "it": 0,
+   "n_signal_chunk": 543,
+   "seeds": [
+    [
+     "stack_blocks_three",
+     100000
+    ],
+    [
+     "stack_blocks_three",
+     100020
+    ],
+    [
+     "stack_blocks_three",
+     100040
+    ],
+    [
+     "stack_blocks_three",
+     100060
+    ]
+   ],
+   "success": [
+    0.75,
+    1.0,
+    1.0,
+    0.5
+   ],
+   "t_rollout": 412.92116022109985,
+   "n_total_chunk": 687,
+   "rss": [
+    2.92,
+    2.87,
+    2.93,
+    2.89,
+    2.92,
+    2.9,
+    2.9,
+    2.9,
+    1.72
+   ],
+   "t_reset": 142.12659859657288,
+   "t_policy": 56.14593553543091,
+   "t_env": 214.58541798591614,
+   "gpu_peak_rollout": 35.0,
+   "t_recompute": 0.0012068748474121094,
+   "t_update": 47.8323290348053,
+   "peak_gb": 16.376950272,
+   "n_chunk": 543,
+   "n_step": 34,
+   "grad_norm": 14.503300526562859,
+   "kl": [
+    0.01008258480578661,
+    0.000859574880450964,
+    0.01672264002263546
+   ],
+   "clip_frac": 0.01695261469713467,
+   "gpu_peak_update": 43.9
+  },
+  {
+   "it": 1,
+   "n_signal_chunk": 619,
+   "seeds": [
+    [
+     "stack_blocks_three",
+     100080
+    ],
+    [
+     "stack_blocks_three",
+     100100
+    ],
+    [
+     "stack_blocks_three",
+     100120
+    ],
+    [
+     "stack_blocks_three",
+     100140
+    ]
+   ],
+   "success": [
+    0.25,
+    1.0,
+    0.875,
+    1.0
+   ],
+   "t_rollout": 394.4252736568451,
+   "n_total_chunk": 763,
+   "rss": [
+    2.77,
+    2.78,
+    2.8,
+    2.83,
+    2.83,
+    2.79,
+    2.8,
+    2.8,
+    2.04
+   ],
+   "t_reset": 111.96756720542908,
+   "t_policy": 57.45452690124512,
+   "t_env": 224.63075971603394,
+   "gpu_peak_rollout": 43.9,
+   "t_recompute": 0.0013604164123535156,
+   "t_update": 53.84329581260681,
+   "peak_gb": 16.37695488,
+   "n_chunk": 619,
+   "n_step": 39,
+   "grad_norm": 12.899141715123104,
+   "kl": [
+    0.00012262786913197488,
+    0.0010255725355818868,
+    0.01121323462575674
+   ],
+   "clip_frac": 0.013079513377772693,
+   "gpu_peak_update": 41.8
+  },
+  {
+   "it": 2,
+   "n_signal_chunk": 350,
+   "seeds": [
+    [
+     "stack_blocks_three",
+     100160
+    ],
+    [
+     "stack_blocks_three",
+     100180
+    ],
+    [
+     "stack_blocks_three",
+     100200
+    ],
+    [
+     "stack_blocks_three",
+     100220
+    ]
+   ],
+   "success": [
+    1.0,
+    0.0,
+    0.75,
+    0.875
+   ],
+   "t_rollout": 511.4390182495117,
+   "n_total_chunk": 1024,
+   "rss": [
+    2.91,
+    2.9,
+    2.92,
+    2.95,
+    2.93,
+    2.9,
+    2.9,
+    2.9,
+    2.16
+   ],
+   "t_reset": 112.29448914527893,
+   "t_policy": 80.10530853271484,
+   "t_env": 318.4572334289551,
+   "gpu_peak_rollout": 41.8,
+   "t_recompute": 0.0007836818695068359,
+   "t_update": 29.827471017837524,
+   "peak_gb": 16.376937472,
+   "n_chunk": 350,
+   "n_step": 22,
+   "grad_norm": 20.104262872175738,
+   "kl": [
+    0.00018843552970793098,
+    0.0011215906124562025,
+    0.0017592699732631445
+   ],
+   "clip_frac": 0.00829725845886225,
+   "gpu_peak_update": 43.9
+  }
+ ],
+ "evals": {},
+ "elapsed": 1551.2584466934204
+}

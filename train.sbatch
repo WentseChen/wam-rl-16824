@@ -47,6 +47,7 @@ runall() {
 rm -f $P/ctl/retry_$SLURM_JOB_ID $P/ctl/quit_$SLURM_JOB_ID
 for a in 1 2 3 4 5 6 7 8; do
   runall; rc=$?; say "attempt $a rc=$rc"; [ $rc = 0 ] && break
+  [ $a -le 2 ] && [ ! -e $P/ctl/quit_$SLURM_JOB_ID ] && { say "auto retry from the last checkpoint"; sleep 20; continue; }  # e.g. a hung simulator
   for i in $(seq 1 72); do [ -e $P/ctl/quit_$SLURM_JOB_ID ] && break 2; [ -e $P/ctl/retry_$SLURM_JOB_ID ] && { rm -f $P/ctl/retry_$SLURM_JOB_ID; continue 2; }; sleep 10; done
   say "no retry in 12 min, releasing the GPU"; break
 done

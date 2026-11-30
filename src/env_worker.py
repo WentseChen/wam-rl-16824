@@ -43,6 +43,11 @@ def worker(conn, idx, task, step_lim, randomized, instruction_type, camera_near)
         os.chdir(ROBOTWIN)
         sys.path.insert(0, ROBOTWIN)
         os.environ["ASSETS_PATH"] = ROBOTWIN
+        spp = int(os.environ.get("WAM_SPP", "0"))
+        if spp > 0:  # cheaper training renders; RoboTwin's setup_scene asks for 32
+            import sapien
+            f = sapien.render.set_ray_tracing_samples_per_pixel
+            sapien.render.set_ray_tracing_samples_per_pixel = lambda n: f(spp)
         import importlib
         from envs.camera import Camera
         from description.utils.generate_episode_instructions import generate_episode_descriptions
@@ -57,6 +62,22 @@ def worker(conn, idx, task, step_lim, randomized, instruction_type, camera_near)
                 def add_camera(s, *a, **k): k["near"] = camera_near; return s._s.add_camera(*a, **k)
                 def __getattr__(s, n): return getattr(s._s, n)
             Camera.load_camera = lambda self, scene, *a, **k: orig(self, Near(scene), *a, **k)
+        if os.environ.get("WAM_FAST", "1") == "1":  # passive forces once per physics step instead of 6-8 times (same values: they depend on the state only)
+            from envs.robot.robot import Robot
+            arm0, grip0 = Robot.set_arm_joints, Robot.set_gripper
+            def _qf_once(self):  # _wam_step counts scene.step() calls, see reset
+                n = getattr(self, "_wam_step", None)
+                if n is None or self._qf_step != n:  # no counter yet (scene setup): as before
+                    self._entity_qf(self.left_entity); self._entity_qf(self.right_entity); self._qf_step = n
+            def set_arm_joints(self, tp, tv, arm_tag):
+                _qf_once(self); self._entity_qf = lambda e: None
+                try: arm0(self, tp, tv, arm_tag)
+                finally: del self._entity_qf
+            def set_gripper(self, gv, arm_tag, gripper_eps=0.1):
+                _qf_once(self); self._entity_qf = lambda e: None
+                try: grip0(self, gv, arm_tag, gripper_eps)
+                finally: del self._entity_qf
+            Robot.set_arm_joints, Robot.set_gripper = set_arm_joints, set_gripper
         cfgs = {}  # task -> (args, module)
         env, n_reset, instr = None, 0, ""
         official = os.environ.get("WAM_EXEC", "official") == "official"
@@ -98,6 +119,12 @@ def worker(conn, idx, task, step_lim, randomized, instruction_type, camera_near)
                 else:
                     raise RuntimeError("no stable seed")
                 env.step_lim, env.run_steps, env.reward_step = step_lim, 0, 0
+                if os.environ.get("WAM_FAST", "1") == "1":
+                    rb, st0 = env.robot, env.scene.step
+                    rb._wam_step, rb._qf_step = 0, None
+                    def _step(st0=st0, rb=rb):
+                        st0(); rb._wam_step += 1
+                    env.scene.step = _step
                 np.random.seed(seed)
                 d = generate_episode_descriptions(task, [_info(env, task)], 1, seed)
                 instr = str(np.random.choice(d[0][itype]))

@@ -3,9 +3,68 @@
 Which part of a world-action model should RL update: the **action** expert, the **video** model, or **both**?
 We fine-tune [Efficient-WAM-RT](https://github.com/jiajun613/Efficient-WAM) with Flow-GRPO (sparse success reward) on two RoboTwin 2.0 tasks and evaluate on four.
 
-> **Status (Nov 27, 15:30 ET): all experiments are finished**, including a second setup with held-out validation ([v2](#v2-held-out-validation-larger-batches)).
+> **Status (Nov 29, 23:00 ET): v3 runs in progress.** Results below are interim; runs marked *running* will be updated. Earlier setups (v1, v2) are finished and follow further down.
 
-## Results
+## v3: one task per run, held-out validation, 36 iterations
+
+Each method is trained on one task at a time from the same BC checkpoint (rng 0), then tested on that task's 48 test seeds (`demo_randomized`, unseen instructions, no exploration noise). Validation: 24 held-out seeds per task, every 4 iterations, never trained on. Training: 4 groups x 8 rollouts per iteration, 144 training seeds per task, at most 1024 chunks per update, KL stop 0.05. Learning rates: Action 3e-6; Video 1e-6; Joint 3e-6 (action expert) / 1e-6 (video model), with separate gradient clipping.
+
+**Test after 12 iterations (v3b)**, successes out of 48:
+
+| Task | BC | Action | Video | Joint |
+|---|---|---|---|---|
+| handover_mic | 23 | 23 | 24 | 21 |
+| stack_blocks_three | 25 | 28 | 29 | 19 |
+| **Pooled / 96** | 48 | 51 | 53 | 40 |
+
+Paired exact McNemar, pooled: Action vs BC +10/-7 (p=0.63), Video vs BC +11/-6 (p=0.33), Joint vs BC +8/-16 (p=0.15); Joint vs Action +8/-19 (p=0.052), Joint vs Video +7/-20 (p=0.019, uncorrected). After 12 iterations no method beats BC, and Joint is the worst.
+
+**Continued to 36 iterations (v3c, from the v3b checkpoints, same settings).** Held-out validation, successes out of 24 (iteration 0 = BC):
+
+| Iteration | 0 | 4 | 8 | 12 | 16 | 20 | 24 | 28 | 32 | 36 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| handover_mic, Action | 16 | 16 | 12 | 14 | 12 | 17 | 8 | 10 | 3 | 7 |
+| handover_mic, Joint | 16 | 15 | 13 | 14 | 14 | 12 | 14 | 14 | 17 | 17 |
+| stack_blocks_three, Action (*running*) | 18 | 18 | 15 | 15 | 15 | 15 | | | | |
+| stack_blocks_three, Video (*running*) | 18 | 20 | 18 | 19 | 15 | 14 | 14 | | | |
+| stack_blocks_three, Joint (*running*) | 18 | 13 | 19 | 13 | 14 | 14 | 19 | | | |
+
+Test on handover_mic after 36 iterations, out of 48: **BC 23, Action 11, Joint 24.** Joint vs Action +15/-2 (p=0.002); Action vs BC +1/-13 (p=0.002); Joint vs BC +4/-3 (p=1.0). handover_mic Video was not extended.
+
+**Reading so far:** with the same hyperparameters, Action-only collapses when trained longer: two iterations (22–23) overshot the KL limit to 0.12 in a single step, and validation fell from 17 to 3. Joint stays at the BC level or slightly above. Joint does not beat BC, but it is markedly more stable than Action-only.
+
+**Running on stack_blocks_three, from BC:**
+
+- **v3d, low learning rate:** Joint (action expert 1e-6, video 3e-7) and Action (1e-6), as a matched pair. Joint validation so far: 18 / 18 / 19 / 18 / 19 at iterations 0–16.
+- **v3e, Joint with DAPO dynamic sampling (`--dapo 2`):** the v3d Joint settings, but groups that all succeed or all fail are dropped and replaced by new training seeds, so every update uses 4 groups with signal. 24 iterations.
+
+Files: `results/v3/` (`final_eval_*`, `val_*`, `train_*`); launchers in `scripts/`.
+
+### Simulator speed
+
+The rollout is mostly CPU-side simulation: about 60% physics step time, 20% scene resets, and 10–15% policy inference. Ray-traced rendering at 32 samples per pixel is the largest share of `get_obs`. Changes, with rollout seconds per 1000 chunks:
+
+| Setting | handover_mic | stack_blocks_three |
+|---|---|---|
+| v3b: A6000, 4 CPU cores | 880–930 | 600–790 |
+| v3c: 12 CPU cores (`OMP_NUM_THREADS=1`) | 650–700 | 570–610 |
+| + 8 spp training renders, passive-force dedupe | 610 | 510–530 |
+| H200, 2 groups at once (16 simulators), process reuse | | 410 |
+
+- **CPU cores:** going from 4 to 12 CPU cores gave the largest gain on A6000.
+- **Passive-force dedupe** (`WAM_FAST=1`, default): RoboTwin computes the same passive forces 6–8 times per physics step; it now computes them once. States and images are bitwise identical (`tools/fast_check.py`); 1.0–1.3x physics speedup.
+- **8 spp training renders** (`--train_spp 8`): about 5x faster ray tracing, mean pixel difference 1.2/255 vs 32 spp. Used only for training rollouts; validation and test stay at 32 spp.
+- **Process reuse** (`--recycle 2`): reusing a simulator process across episodes cuts a reset from about 10 s to about 3 s. On stack_blocks_three, states and images are bitwise identical to a fresh process (`tools/recycle_check.py`), including after 7 earlier episodes.
+- **`--par 2`:** rolls out 2 seed groups at once; needs about 100 GB of GPU memory, so H200 only.
+
+Per iteration, Joint on stack_blocks_three went from 777 s of rollout (v3b) to 342 s (H200, `--par 2`).
+
+### Fixes in v3
+
+- **Text cache:** stack_blocks_three seeds beyond the first 96 produced instructions missing from the text cache, so training crashed at iteration 24. `tools/enc_stack.py` encodes every instruction the task can produce: 235 instructions, 152 of them new. The 3 re-encoded instructions that were already cached matched bit for bit.
+- **Auto-retry:** `train.sbatch` now retries automatically after a failure (for example, a hung simulator) and resumes from the last checkpoint.
+
+## Results (v1)
 
 Successes out of 48 (paired evaluation seeds, `demo_randomized`, unseen instructions, no exploration noise):
 
@@ -141,7 +200,8 @@ About 61 GPU-hours in total (57 on RTX A6000, 3 on H200; v2 alone 24), over abou
 
 - `src/train.py` trainer and evaluation, `src/env_worker.py` RoboTwin worker, `src/cfg.yml` model config, `src/seeds_train.json` seeds (subset of RLinf)
 - `train.sbatch` Slurm job (downloads weights and assets to node-local disk)
-- `results/` per-seed evaluations and training curves; `python summarize.py` reprints the table and tests (run it from the repo root)
+- `results/` per-seed evaluations and training curves; `python summarize.py` reprints the table and tests (run it from the repo root) (v1/v2; v3 files are in `results/v3/`)
+- `scripts/v3*_submit.sh` v3 launchers (set `WAM_ROOT`); `tools/` text-cache encoder and simulator checks (`fast_check.py`, `recycle_check.py`, `prof_env.py`)
 
 No weights or third-party source are included.
 
