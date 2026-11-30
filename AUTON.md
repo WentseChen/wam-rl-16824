@@ -98,3 +98,5 @@ Pass variables as a prefix: an explicit `--export` gets jobs held on this cluste
 
 - `results/auton/eval_<run>.json`: per-seed test results. `results/auton/train_<run>.json`: per-iteration training stats (`train_bc.json` is the `prep` log).
 - `summarize_auton.py`: reprints the tables above.
+- `plot_auton.py`: writes the training and result plots to `results/auton/plots/`.
+- Rollout videos: `train.py --mode record --record spec.json --rec_dir DIR` replays test seeds for a list of checkpoints (deterministic, same initial noise as the evaluation; 187 of 192 episodes matched it). `python src/compose_videos.py OUT DIR...` builds side-by-side grids per scene. The videos (470 MB) are on the Auton scratch disk, not in git.

@@ -47,7 +47,13 @@ def get_args():
     p.add_argument("--skip_last", type=int, default=1)
     p.add_argument("--clip", type=float, default=0.2)
     p.add_argument("--camera_near", type=float, default=0.01)
-    p.add_argument("--mode", choices=["prep", "action", "video", "both", "sft", "sft_rl"], required=True)
+    p.add_argument("--mode", choices=["prep", "action", "video", "both", "sft", "sft_rl", "record"], required=True)
+    p.add_argument("--record", default="", help="record mode: JSON file {\"ckpts\": [[label, latest.pt path or \"bc\"], ...], "
+                   "\"batches\": [[task, first test-seed index], ...]}; replays those test batches exactly as the final "
+                   "evaluation ran them (same 8 seeds, same initial noise) and saves every episode as an MP4")
+    p.add_argument("--rec_dir", default="", help="record mode: output directory (<label>/<task>_s<seed>.mp4, manifest.json)")
+    p.add_argument("--rec_every", type=int, default=4, help="record mode: one frame after every so many actions")
+    p.add_argument("--rec_fps", type=int, default=10)
     p.add_argument("--sft_lr", type=float, default=1e-5, help="video SFT lr (Efficient-WAM stage 3 used 1e-5 for the video model)")
     p.add_argument("--sft_data", choices=["all", "success"], default="all", help="chunks used as SFT targets: every rollout, or successful episodes only")
     p.add_argument("--sft_epochs", type=int, default=1, help="passes over the (at most --max_chunks) SFT chunks per iteration")
@@ -103,7 +109,7 @@ def get_args():
     p.add_argument("--out", default="bench.json")
     a = p.parse_args()
     os.environ["WAM_EXEC"] = a.exec
-    a.micro = a.micro or {"action": 16, "video": 8, "both": 4, "prep": 8, "sft": 8, "sft_rl": 16}[a.mode]
+    a.micro = a.micro or {"action": 16, "video": 8, "both": 4, "prep": 8, "sft": 8, "sft_rl": 16, "record": 8}[a.mode]
     assert a.mb % a.micro == 0 and a.mb % a.sft_micro == 0
     a.rl = a.mode in ("action", "video", "both", "sft_rl")
     a.sft = a.mode in ("sft", "sft_rl")
@@ -348,11 +354,14 @@ def main():
         lat = lat if torch.is_tensor(lat) else torch.stack(list(lat))
         return lat[:, :, 1:].contiguous()
 
-    def rollout(specs, sde=True, collect=True):
+    def rollout(specs, sde=True, collect=True, rec=None):
         """specs: one (task, step limit, seed, instruction type) per env. Returns stats, chunk data, trajectory index of every chunk, success."""
         r = dict(t_reset=0., t_policy=0., t_env=0., t_vae=0.)
         t = time.time(); rs = envs.reset(specs); r["t_reset"] = time.time() - t
         obs = {i: x["obs"] for i, x in enumerate(rs)}
+        if rec is not None:  # record mode: the policy's composite camera image, at reset and after every rec_every-th action
+            for i, x in enumerate(rs):
+                rec["frames"][i] = [np.round(x["obs"]["image"] * 255).astype(np.uint8)[None]]; rec["instr"][i] = x["obs"]["instruction"]
         succ, data, traj = np.zeros(len(specs)), [], []
         lim, n = math.ceil(max(x[1] for x in specs) / rt.chunk_size) + 1, 0
         while obs and n < lim:
@@ -361,7 +370,10 @@ def main():
             torch.cuda.synchronize(); t = time.time()
             acts, d = act([obs[i] for i in ids], sde); torch.cuda.synchronize(); r["t_policy"] += time.time() - t
             if collect: data.append(d); traj += ids
-            t = time.time(); out = envs.step(ids, [(x, FRAME_EVERY) for x in acts] if frames else list(acts)); r["t_env"] += time.time() - t
+            step_args = [(x, FRAME_EVERY) for x in acts] if frames else [(x, a.rec_every) for x in acts] if rec is not None else list(acts)
+            t = time.time(); out = envs.step(ids, step_args); r["t_env"] += time.time() - t
+            if rec is not None:
+                for i, o in zip(ids, out): rec["frames"][i].append(o["frames"]); rec["n_chunk"][i] = n + 1
             if frames:
                 t = time.time()
                 cimg = torch.from_numpy(np.stack([obs[i]["image"] for i in ids])).cuda()
@@ -468,6 +480,41 @@ def main():
             bc_res.update(evaluate([tk])); write_json(bc_res, bcf)
             log(f"BC eval {tk} {bc_res[tk]['success']:.3f} env {bc_res[tk]['t_env']:.0f}s policy {bc_res[tk]['t_policy']:.0f}s reset {bc_res[tk]['t_reset']:.0f}s rounds {bc_res[tk]['rounds']}")
         res["bc_eval"] = bc_res; save(); envs.close(); log("ALL_DONE"); return
+
+    if a.mode == "record":
+        import imageio.v2 as iio
+        spec = json.load(open(a.record)); os.makedirs(a.rec_dir, exist_ok=True)
+        P = dict(model.named_parameters())
+        base = {n: p.detach().to("cpu", copy=True) for n, p in act_p + vid_p}  # BC weights, restored before each checkpoint
+        mf = os.path.join(a.rec_dir, "manifest.json"); man = json.load(open(mf)) if os.path.exists(mf) else {}
+        for label, ck in spec["ckpts"]:
+            with torch.no_grad():
+                for n, v in base.items(): P[n].copy_(v)
+                if ck != "bc":  # the trained parameters, as push() sets them for the final evaluation
+                    c = torch.load(ck, map_location="cpu")
+                    for n, v in zip(c["names"], c["masters"]): P[n].copy_(v.to(P[n].device))
+                    del c
+            sub = "".join(ch if ch.isalnum() else "_" for ch in label.lower()).strip("_")
+            while "__" in sub: sub = sub.replace("__", "_")
+            os.makedirs(os.path.join(a.rec_dir, sub), exist_ok=True)
+            for tk, s in spec["batches"]:
+                key = f"{label} {tk} {s}"
+                if key in man: continue
+                ev = SEEDS[tk][1][s:s + a.n_env]
+                rec = dict(frames={}, instr={}, n_chunk={})
+                torch.manual_seed(10_000 + s)  # as evaluate()
+                r, _, _, sc = rollout([(tk, LIM[tk], x, "unseen") for x in ev], sde=False, collect=False, rec=rec)
+                for i, x in enumerate(ev):
+                    fr = np.concatenate(rec["frames"][i]).transpose(0, 2, 3, 1)
+                    w = iio.get_writer(os.path.join(a.rec_dir, sub, f"{tk}_s{x}.mp4"), fps=a.rec_fps, codec="libx264",
+                                       quality=None, ffmpeg_params=["-crf", "16", "-pix_fmt", "yuv420p"], macro_block_size=16)
+                    for f in fr: w.append_data(f)
+                    w.close()
+                man[key] = dict(label=label, dir=sub, ckpt=ck, task=tk, batch=s, seeds=[int(x) for x in ev], success=[bool(v) for v in sc],
+                                instruction=[rec["instr"][i] for i in range(len(ev))], n_chunk=[rec["n_chunk"].get(i, 0) for i in range(len(ev))],
+                                real_seed=r["real_seed"])
+                write_json(man, mf); log(f"recorded {key}: {int(sc.sum())}/{len(ev)}")
+        envs.close(); log("ALL_DONE"); return
 
     # RL trains rl_names, SFT trains sft_names. In sft_rl the two sets are disjoint (action expert / video model) and
     # each phase freezes the other set: video tokens attend to action tokens, so without that the SFT loss would also
